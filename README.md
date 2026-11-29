@@ -247,3 +247,7 @@ Found a rough edge or have a useful improvement? Open an issue with the command,
 ## License
 
 [MIT](LICENSE). Make something worth watching.
+
+## Author
+
+Built by **Pranav PK** (`@pranav256`) — [Portfolio](https://pranav256.vercel.app) · [GitHub](https://github.com/pranav256)
