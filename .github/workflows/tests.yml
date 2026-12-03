@@ -111,6 +111,7 @@ jobs:
         with:
           name: engine-browser-failure
           path: Hooky-website/.design-review/
+          include-hidden-files: true
 
   media-smoke:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.media_smoke }}
