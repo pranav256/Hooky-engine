@@ -1,7 +1,13 @@
 ﻿"""The documented .env syntax must work, including uncommented examples."""
 import pytest
+from pathlib import Path
 
 from hooky.dotenv import parse_value, parse_dotenv, dump_dotenv, validate_settings
+
+
+def test_first_run_template_has_no_placeholder_credentials():
+    settings = parse_dotenv((Path(__file__).parents[1] / ".env.example").read_text(encoding="utf-8"))
+    assert all(settings[key] == "" for key in ("GEMINI_API_KEY", "IG_USERNAME", "IG_PASSWORD"))
 
 
 @pytest.mark.parametrize("raw,expected", [

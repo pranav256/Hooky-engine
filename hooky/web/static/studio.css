@@ -1,4 +1,5 @@
 /* Hooky Studio shell and material. Engine-generated utility classes live in studio-tailwind.css. */
+[hidden] { display: none !important; }
 :root {
   --paper: var(--hooky-bg);
   --panel: var(--hooky-panel);
@@ -594,9 +595,6 @@ textarea:focus {
 #pipeline-stepper[data-state="completed"] #stepper-status-text,
 #pipeline-stepper[data-state="completed"] #stepper-percent {
   color: var(--hooky-success);
-}
-.gallery-actions a[hidden] {
-  display: none;
 }
 .gallery-actions {
   flex-wrap: wrap;
@@ -1239,11 +1237,6 @@ textarea:focus {
   border-radius: 0.5rem;
   font-size: 0.75rem;
   margin-bottom: 1.25rem;
-}
-.first-run[hidden],
-button[hidden],
-.panel-feedback button[hidden] {
-  display: none;
 }
 .first-run button,
 .panel-feedback button,

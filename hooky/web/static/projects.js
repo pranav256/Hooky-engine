@@ -22,7 +22,7 @@ function projectDirty() {
   return CURRENT_HOOKS.length > 0 && (!currentProject || JSON.stringify(projectPayload()) !== projectBaseline);
 }
 function updateProjectControls() {
-  const busy = projectLoading || jobStarting || Boolean(activeJobId) || jobsLoading;
+  const busy = projectLoading || jobStarting || sourceUploading || Boolean(activeJobId) || jobsLoading;
   const canSave = CURRENT_HOOKS.length && sourceForHooks === document.getElementById("source-url").value.trim();
   document.getElementById("project-save").disabled = busy || !canSave;
   document.getElementById("project-copy").disabled = busy || !canSave || !currentProject;

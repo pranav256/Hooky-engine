@@ -72,6 +72,7 @@ def test_number_only_renderer_sends_only_numeric_label(tmp_path, monkeypatch):
 
     monkeypatch.setattr(renderer, "cut_clip", cut)
     monkeypatch.setattr(renderer, "get_duration", lambda path: 2.0)
+    monkeypatch.setattr(renderer, "_valid_render", lambda path, expected, **kwargs: path.is_file())
     monkeypatch.setattr(renderer, "has_audio", lambda path: False)
     monkeypatch.setattr(renderer.subprocess, "run", assemble)
     output = renderer.render_part(

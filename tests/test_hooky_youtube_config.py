@@ -37,6 +37,18 @@ def test_unsupported_browser_is_rejected_before_yt_dlp_runs(monkeypatch) -> None
         downloader.yt_dlp_auth_opts()
 
 
+def test_browser_keyring_is_normalized_and_validated(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "YTDLP_COOKIES_FROM_BROWSER", "chrome+gnomekeyring:Profile 1")
+
+    assert downloader.yt_dlp_auth_opts()["cookiesfrombrowser"] == (
+        "chrome", "Profile 1", "GNOMEKEYRING", None)
+
+    monkeypatch.setenv("YTDLP_COOKIES_FROM_BROWSER", "chrome+unsupported")
+    with pytest.raises(ValueError, match="Unsupported keyring"):
+        downloader.yt_dlp_auth_opts()
+
+
 def test_browser_and_cookie_file_methods_are_mutually_exclusive(tmp_path: Path, monkeypatch) -> None:
     cookie_file = tmp_path / "cookies.txt"
     cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
@@ -57,6 +69,17 @@ def test_cookie_file_must_exist_and_tilde_paths_are_expanded(tmp_path: Path, mon
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("YTDLP_COOKIES_FILE", "~/cookies.txt")
+
+    assert downloader.yt_dlp_auth_opts() == {"cookiefile": str(cookie_file)}
+
+
+def test_relative_cookie_file_uses_project_root(tmp_path: Path, monkeypatch) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    cookie_file = project / "cookies.txt"
+    cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    monkeypatch.setattr(downloader, "PROJECT_ROOT", project)
+    monkeypatch.setenv("YTDLP_COOKIES_FILE", "cookies.txt")
 
     assert downloader.yt_dlp_auth_opts() == {"cookiefile": str(cookie_file)}
 

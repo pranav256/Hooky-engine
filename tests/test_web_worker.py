@@ -10,6 +10,27 @@ from hooky import config
 from hooky.web import worker
 
 
+def test_short_source_ranked_scenes_stay_inside_media_and_refresh_duration():
+    from hooky.web.analyzer import extract_ranked_scenes
+
+    cues = [{"start": 0, "end": 12, "text": "This startup lesson explains why talking to customers first saves your team time and money."}]
+    hooks = extract_ranked_scenes(cues, 12)
+    assert len(hooks) == 1
+    assert (hooks[0]["start"], hooks[0]["end"]) == (0, 12)
+    assert hooks[0]["duration_seconds"] == 12
+
+
+def test_ai_suggestions_are_bounded_and_overlaps_removed():
+    from hooky.web.analyzer import _bound_hooks
+
+    hooks = _bound_hooks([
+        {"start": 0, "end": 110}, {"start": 80, "end": 100},
+        {"start": 95, "end": 130}, {"start": 150, "end": 170},
+        {"start": float("nan"), "end": 10},
+    ], 120)
+    assert [(hook["start"], hook["end"]) for hook in hooks] == [(0, 90), (95, 120)]
+
+
 def test_worker_only_publishes_changed_progress_and_final_state(tmp_path, monkeypatch, capsys):
     from hooky.web import analyzer
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
@@ -51,6 +72,27 @@ def test_batch_worker_emits_immediate_clip_checkpoint(tmp_path, monkeypatch, cap
     assert events[0]["result"]["clips"][0]["status"] == "completed"
     assert events[0]["output_files"] == ["Source/reel.mp4"]
     assert events[-1]["status"] == "failed"
+
+
+@pytest.mark.parametrize("target", ["https://example.com/video", "local:" + "a" * 32])
+def test_make_worker_publishes_outputs_after_clip_failure(tmp_path, monkeypatch, capsys, target):
+    from hooky.web import rendering
+
+    monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(worker.os, "environ", os.environ.copy())
+    monkeypatch.setattr(rendering, "prepare_source", AsyncMock(return_value=({"title": "Source", "duration": 60}, [])))
+    monkeypatch.setattr(rendering, "extract_ranked_scenes", lambda *args, **kwargs: [
+        {"title": "Failed", "start": 0, "end": 5}, {"title": "Saved", "start": 10, "end": 15}])
+    monkeypatch.setattr(rendering, "render_clip", AsyncMock(side_effect=[RuntimeError("bad segment"), "Source/saved.mp4"]))
+    job = {"id": "make_checkpoint", "type": "make", "status": "running", "progress": 5}
+    assert asyncio.run(worker.run({"job": job, "payload": {"target": target, "style": "gold", "framing": "fit"}})) == 1
+    events = [json.loads(line.removeprefix(worker.EVENT_PREFIX))
+              for line in capsys.readouterr().out.splitlines() if line.startswith(worker.EVENT_PREFIX)]
+    assert len(events[0]["result"]["hooks"]) == 2
+    assert events[-2]["status"] == "running"
+    assert [clip["status"] for clip in events[-2]["result"]["clips"]] == ["failed", "completed"]
+    assert events[-2]["output_files"] == ["Source/saved.mp4"]
+    assert events[-1]["status"] == "failed" and events[-1]["output_files"] == ["Source/saved.mp4"]
 
 
 @pytest.mark.parametrize("outcome", ["success", "ai_fallback", "source_failure", "metadata_failure"])

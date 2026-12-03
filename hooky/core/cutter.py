@@ -7,6 +7,7 @@ AAC audio. The optional ASS file is burned in during that same encode.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from uuid import uuid4
@@ -16,7 +17,7 @@ from ..config import AUDIO_NORMALIZATION, CLIP_HEIGHT, CLIP_WIDTH, OUTPUT_DIR, T
 from .lowspec import (AUDIO_BITRATE, X264_CRF, X264_PRESET,
                       lowspec_encode_args, lowspec_input_args)
 from .subtitles import build_ass, FONT_OVERRIDE, STYLES
-from .utils import format_timestamp, has_audio, vertical_crop_filter, get_duration
+from .utils import format_timestamp, has_audio, vertical_crop_filter, get_stream_durations
 from .checkpoints import atomic_json, digest, file_revision, source_id, clip_id
 
 
@@ -48,6 +49,10 @@ def _ffmpeg_error(result: subprocess.CompletedProcess[str], action: str,
     return RuntimeError(f"ffmpeg failed for {name}")
 
 
+class IncompleteRenderError(RuntimeError):
+    """A successful FFmpeg process did not produce a complete clip."""
+
+
 def cut_clip(video_path: Path, start: float, end: float, out_path: Path,
               ass_path: Path | None = None, framing: str = "center",
               background_height: int = 0, label: str = "", *,
@@ -65,7 +70,13 @@ def cut_clip(video_path: Path, start: float, end: float, out_path: Path,
         # The parts renderer supplies only a numeric series label, not source text.
         if not all(char.isdigit() or char in "Part /" for char in label):
             raise ValueError("Unsupported part label")
-        vf += (f",drawtext=text='{label}':fontsize=64:fontcolor=white:"
+        fontfile = ""
+        if os.name == "nt":
+            arial = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "arial.ttf"
+            if arial.is_file():
+                font_path = str(arial).replace("\\", "/").replace(":", "\\:")
+                fontfile = f"fontfile='{font_path}':"
+        vf += (f",drawtext={fontfile}text='{label}':fontsize=64:fontcolor=white:"
                "borderw=3:bordercolor=black:x=(w-tw)/2:y=h*0.08")
 
     cmd = [
@@ -77,7 +88,8 @@ def cut_clip(video_path: Path, start: float, end: float, out_path: Path,
         *(_VIDEO_ARGS if not draft else ["-r", "24", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p", *lowspec_encode_args()]),
         "-movflags", "+faststart",
     ]
-    if has_audio(video_path):
+    require_audio = has_audio(video_path)
+    if require_audio:
         cmd += [
             "-map", "0:a:0?",
             "-c:a", "aac", "-b:a", AUDIO_BITRATE,
@@ -95,8 +107,15 @@ def cut_clip(video_path: Path, start: float, end: float, out_path: Path,
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
         if result.returncode != 0:
             raise _ffmpeg_error(result, "render", out_path.name)
-        if not temporary.exists() or not _valid_render(temporary, end - start):
-            raise RuntimeError(f"ffmpeg produced incomplete output for {out_path.name}")
+        if not temporary.exists() or not _valid_render(temporary, end - start, require_audio=require_audio):
+            try:
+                observed = ", ".join(f"{kind} {seconds:.3f}s" for kind, seconds in get_stream_durations(temporary).items())
+                detail = f"expected {end - start:.3f}s, got {observed or 'no media streams'}"
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                detail = f"could not verify output: {exc}"
+            if result.stderr:
+                print(f"[clip] ffmpeg output:\n{result.stderr[-2000:]}", file=sys.stderr)
+            raise IncompleteRenderError(f"ffmpeg produced incomplete output for {out_path.name} ({detail})")
         temporary.replace(out_path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -137,9 +156,12 @@ def _load_render_state(path: Path) -> dict:
         return {}
 
 
-def _valid_render(path: Path, duration: float) -> bool:
+def _valid_render(path: Path, duration: float, *, require_audio: bool = False) -> bool:
     try:
-        return path.stat().st_size > 0 and abs(get_duration(path) - duration) < 0.5
+        streams = get_stream_durations(path)
+        return (path.stat().st_size > 0 and "video" in streams
+                and (not require_audio or "audio" in streams)
+                and all(abs(seconds - duration) < 0.5 for seconds in streams.values()))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return False
 
@@ -183,7 +205,7 @@ def cut_all_clips(video_path: Path, clips: list[dict], output_dir: Path | None =
 
         cached = render_state.get(stem, {})
         can_resume = (cached.get("signature") == signature
-                      and _valid_render(clip_path, end - start))
+                      and _valid_render(clip_path, end - start, require_audio=has_audio(video_path)))
         if not can_resume:
             framing = clip.get("framing", "center")
             cut_kwargs = {"ass_path": ass_path, "framing": framing}

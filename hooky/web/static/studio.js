@@ -104,6 +104,7 @@ let jobs = [],
   sourceForHooks = "",
   activeTab = "studio";
 let jobStarting = false,
+  sourceUploading = false,
   jobLoopRunning = false,
   jobsLoading = false,
   jobsFailed = false,
@@ -912,7 +913,7 @@ function toggleTerminalLogs() {
 // ==================== ENGINE API CALLS ====================
 
 function updateJobControls() {
-  const busy = jobStarting || Boolean(activeJobId) || jobsLoading || jobsFailed || projectLoading;
+  const busy = jobStarting || sourceUploading || Boolean(activeJobId) || jobsLoading || jobsFailed || projectLoading;
   const changedSource =
     sourceForHooks !== document.getElementById("source-url").value.trim();
   document.getElementById("source-state").textContent =
@@ -927,8 +928,9 @@ function updateJobControls() {
   document.getElementById("forget-local-source").hidden = !/^local:[0-9a-f]{32}$/.test(document.getElementById("source-url").value.trim());
   document.getElementById("forget-local-source").disabled = busy;
   document.getElementById("source-url").disabled =
-    jobStarting || Boolean(activeJobId) || projectLoading;
-  document.getElementById("clip-topic").disabled = jobStarting || Boolean(activeJobId) || projectLoading;
+    jobStarting || sourceUploading || Boolean(activeJobId) || projectLoading;
+  document.getElementById("local-video-file").disabled = busy;
+  document.getElementById("clip-topic").disabled = jobStarting || sourceUploading || Boolean(activeJobId) || projectLoading;
   document.querySelectorAll(".studio-overrides button, .hook-select, #timing-start, #timing-end").forEach((control) => { control.disabled = projectLoading; });
   updateProjectControls();
   document.querySelectorAll(".caption-phrase textarea").forEach((field) => { field.disabled = busy || changedSource; });
@@ -939,6 +941,26 @@ function updateJobControls() {
   document.getElementById("job-cancel-btn").hidden = !activeJobId;
   document.getElementById("job-cancel-btn").disabled = cancelPending;
 }
+function plannedJobClips(job) {
+  return job.type === "batch" ? job.request?.clips : job.type === "make" ? job.result?.hooks : null;
+}
+function completedClipIndices(job, seen = new Set()) {
+  if (seen.has(job.id)) return new Set();
+  seen.add(job.id);
+  const planned = plannedJobClips(job) || [], outcomes = job.result?.clips;
+  const completed = new Set(planned.flatMap((clip, index) =>
+    job.status === "completed" || (Array.isArray(outcomes)
+      ? outcomes.some(outcome => outcome.index === index && outcome.status === "completed")
+      : index < (job.output_files?.length || 0)) ? [index] : []));
+  for (const recovery of jobs.filter(candidate => candidate.request?.resume_of === job.id)) {
+    for (const index of completedClipIndices(recovery, seen)) {
+      const originalIndex = recovery.request.resume_indices?.[index];
+      if (Number.isInteger(originalIndex) && originalIndex >= 0 && originalIndex < planned.length)
+        completed.add(originalIndex);
+    }
+  }
+  return completed;
+}
 function renderJobHistory() {
   const container = document.getElementById("jobs-list");
   container.replaceChildren();
@@ -948,8 +970,8 @@ function renderJobHistory() {
       title = document.createElement("strong"),
       detail = document.createElement("small"),
       status = document.createElement("span");
-    const batchClips = job.type === "batch" && Array.isArray(job.request?.clips) ? job.request.clips : null;
-    const savedClips = Array.isArray(job.result?.clips) ? job.result.clips.filter((clip) => clip.status === "completed").length : 0;
+    const batchClips = plannedJobClips(job);
+    const savedClips = batchClips ? completedClipIndices(job).size : job.output_files?.length || 0;
     title.textContent = job.title || job.url || job.target || job.type || "Job";
     detail.textContent = (job.type || "job") + " · " + job.id + (batchClips ? ` · ${savedClips} of ${batchClips.length} clips saved` : "");
     description.append(title, detail);
@@ -979,9 +1001,9 @@ function renderJobHistory() {
         switchTab("studio");
       };
       row.append(restore);
-    } else if (["failed", "cancelled", "interrupted"].includes(job.status)) {
+    } else if (["failed", "cancelled", "interrupted"].includes(job.status) && (!batchClips?.length || savedClips < batchClips.length)) {
       const retry = document.createElement("button");
-      retry.textContent = job.type === "batch" ? "Resume unfinished clips" : "Retry job";
+      retry.textContent = batchClips?.length ? "Resume unfinished clips" : "Retry job";
       retry.disabled = Boolean(activeJobId) || jobStarting;
       retry.onclick = () => retryJob(job);
       row.append(retry);
@@ -1095,14 +1117,13 @@ async function finishJob(job) {
       document.createTextNode(
         job.type === "analyze"
           ? job.result?.topic && !job.result.hooks?.length ? "No topic matches. Try a broader topic or clear it to detect general hooks." : "Hooks ready. Select a moment to export."
-          : "Export complete. Your clips are saved.",
+          : job.type === "draft" ? "Draft preview ready. Review it before exporting." : "Export complete. Your clips are saved.",
       ),
     );
-    if (job.type !== "analyze") {
+    if (!["analyze", "draft"].includes(job.type)) {
       const folder = document.createElement("button"),
         clips = document.createElement("button");
       folder.textContent = "Open folder";
-      folder.hidden = job.type === "draft";
       folder.onclick = () => openOutputFolder(job.output_file, job.id, folder);
       clips.textContent = "View clips";
       clips.onclick = () => switchTab("gallery");
@@ -1275,7 +1296,7 @@ async function cancelJob(id = activeJobId) {
   }
 }
 async function startJob(type, endpoint, payload) {
-  if (jobStarting || activeJobId || jobsLoading || jobsFailed || projectLoading) return;
+  if (jobStarting || sourceUploading || activeJobId || jobsLoading || jobsFailed || projectLoading) return;
   if ((type === "make" || type === "analyze") && currentProject && !confirmProjectChange("Analyze a new source?")) return;
   document.getElementById("studio-alert").classList.add("hidden");
   jobStarting = true;
@@ -1332,10 +1353,11 @@ async function triggerAnalyze() {
 }
 function updateBatchButton() {
   const count = CURRENT_HOOKS.filter((hook) => hook.export_selected).length;
+  const busy = jobStarting || sourceUploading || Boolean(activeJobId) || jobsLoading || jobsFailed || projectLoading;
   const button = document.getElementById("batch-render-btn");
   button.textContent = `Export selected (${count})`;
-  button.disabled = count < 1 || jobStarting || Boolean(activeJobId) || sourceForHooks !== document.getElementById("source-url").value.trim();
-  document.getElementById("draft-render-btn").disabled = !CURRENT_HOOKS.length || jobStarting || Boolean(activeJobId);
+  button.disabled = count < 1 || busy || sourceForHooks !== document.getElementById("source-url").value.trim();
+  document.getElementById("draft-render-btn").disabled = !CURRENT_HOOKS.length || busy;
 }
 function setBatchSelection(id, selected) {
   const hook = CURRENT_HOOKS.find((item) => String(item.id) === String(id));
@@ -1354,9 +1376,12 @@ function resetCrop() {
 async function uploadLocalVideo(event) {
   const file = event.target.files?.[0];
   if (!file) return;
+  if (jobStarting || sourceUploading || activeJobId || projectLoading) return;
+  if (currentProject && !confirmProjectChange("Upload a new source?")) { event.target.value = ""; return; }
   if (file.size > 2 * 1024 ** 3) return appendConsoleLog("[error] Local videos must be 2 GiB or smaller.");
   const input = event.target;
-  input.disabled = true;
+  sourceUploading = true;
+  updateJobControls();
   appendConsoleLog(`[source] Uploading ${file.name}…`);
   try {
     const response = await fetch("/api/sources", { method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(file.name) }, body: file, signal: AbortSignal.timeout(1800000) });
@@ -1377,7 +1402,7 @@ async function uploadLocalVideo(event) {
     switchPreviewMode("player");
     appendConsoleLog(`[source] ${data.title} ready (${Math.round(data.duration)}s).`);
   } catch (error) { appendConsoleLog("[error] " + error.message + " Your current selection was kept."); }
-  finally { input.disabled = false; input.value = ""; }
+  finally { sourceUploading = false; input.value = ""; updateJobControls(); }
 }
 async function forgetLocalVideo() {
   const source = document.getElementById("source-url").value.trim();
@@ -1481,11 +1506,15 @@ async function retryJob(job) {
     );
   document.getElementById("source-url").value = source;
   switchTab("studio");
-  if (job.type === "batch") {
-    const clips = (job.request.clips || []).filter((clip, index) => job.result?.clips?.[index]?.status !== "completed");
+  const plannedClips = plannedJobClips(job);
+  if (plannedClips?.length) {
+    const completed = completedClipIndices(job);
+    const indices = plannedClips.flatMap((clip, index) => completed.has(index) ? [] : [index]);
+    const clips = indices.map(index => plannedClips[index]);
     if (!clips.length) return appendConsoleLog("[job] All selected clips finished; no retry is needed.");
-    return startJob("batch", "/api/jobs/batch", { url: source, video_title: job.request.video_title,
-      style: job.request.style, framing: job.request.framing, clips });
+    return startJob("batch", "/api/jobs/batch", { url: source, video_title: job.video_title || job.result?.video_title,
+      style: job.style || job.result?.recommended_style, framing: job.framing || job.result?.recommended_framing,
+      clips, resume_of: job.id, resume_indices: indices });
   }
   if (job.type === "analyze") {
     document.getElementById("clip-topic").value = job.topic || "";

@@ -24,7 +24,7 @@ def _estimate_disk_need(entries: Sequence[dict] = (), *, needs_download: bool = 
     """Estimate temporary space for one links run without downloading anything."""
     estimate = 512 * 1024 ** 2  # analysis, subtitles, and transient ffmpeg files
     counted_download = False
-    for entry in entries:
+    for entry in entries[:pipeline_cli._positive_env("MAKE_MAX_SOURCES", 2)]:
         target = str(entry.get("url", ""))
         if target.lower().startswith(("http://", "https://")):
             estimate += 4 * _GIB
@@ -49,7 +49,11 @@ def _preflight(*, needs_download: bool = False,
     for executable in ("ffmpeg", "ffprobe"):
         if shutil.which(executable) is None:
             failures.append(f"{executable} is missing; run {launcher}")
-    if importlib.util.find_spec("google.genai") is None:
+    try:
+        genai_available = importlib.util.find_spec("google.genai") is not None
+    except (ImportError, ValueError):
+        genai_available = False
+    if not genai_available:
         failures.append(f"google-genai is missing; run {launcher}")
     if not os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY).strip():
         failures.append("GEMINI_API_KEY is missing; set it in .env")
@@ -77,6 +81,8 @@ def _preflight(*, needs_download: bool = False,
             )
     except OSError as exc:
         warnings.append(f"could not inspect free disk space: {exc}")
+    except ValueError as exc:
+        failures.append(str(exc))
     if failures:
         print("[hooky] Preflight failed:", file=sys.stderr)
         for failure in failures:

@@ -20,6 +20,28 @@ def test_no_arguments_run_the_default_links_flow(monkeypatch) -> None:
     links.assert_called_once_with()
 
 
+def test_missing_google_parent_package_is_an_actionable_preflight_error(tmp_path, monkeypatch, capsys):
+    from hooky import desktop
+
+    monkeypatch.setattr(cli, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(cli, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: name)
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture")
+    monkeypatch.setenv("STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(desktop, "notify", Mock())
+    monkeypatch.setattr(cli.importlib.util, "find_spec", Mock(side_effect=ModuleNotFoundError("No module named 'google'")))
+    assert cli._preflight() == 2
+    assert "google-genai is missing" in capsys.readouterr().err
+
+
+def test_disk_preflight_counts_only_sources_this_run_can_process(monkeypatch):
+    monkeypatch.setenv("MAKE_MAX_SOURCES", "2")
+    entries = [{"url": f"https://example.com/video-{index}"} for index in range(20)]
+    assert cli._estimate_disk_need(entries) == int(8.5 * cli._GIB)
+    monkeypatch.setenv("MAKE_MAX_SOURCES", "1")
+    assert cli._estimate_disk_need(entries) == int(4.5 * cli._GIB)
+
+
 def test_setup_command_dispatches_to_the_offline_handler(monkeypatch) -> None:
     from hooky.setup import cli as setup_cli
 

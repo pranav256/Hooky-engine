@@ -46,9 +46,9 @@ async def run(request: dict) -> int:
                 job.update(status="completed", result={"draft_url": f"/api/jobs/{job['id']}/draft"})
             else:
                 job.update(status="completed", output_file=output, output_files=[output])
-        elif payload.get("target", "").startswith(("http://", "https://")):
+        elif payload.get("target", "").startswith(("http://", "https://", "local:")):
             from hooky.web.rendering import make_url
-            outputs = await make_url(payload, job, cache)
+            outputs = await make_url(payload, job, cache, checkpoint=lambda: emit_event(job))
             job.update(status="completed", output_file=outputs[0], output_files=outputs)
         else:
             from hooky.config import LINKS_FILE, CHANNELS_FILE

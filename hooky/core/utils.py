@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import subprocess
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 
@@ -22,9 +23,53 @@ def _probe_media_cached(path: str, _mtime_ns: int, _size: int) -> dict:
     """Read duration and stream types once for each file revision."""
     result = subprocess.run([
         "ffprobe", "-v", "error", "-show_entries",
-        "format=duration:stream=codec_type", "-of", "json", path,
+        "format=duration:stream=index,codec_type,start_time,duration,width,height", "-of", "json", path,
     ], capture_output=True, text=True, check=True, timeout=30)
     return json.loads(result.stdout)
+
+
+def probe_media(path: Path) -> dict:
+    """Read container and stream metadata, cached per file revision."""
+    return _probe_media_cached(*_probe_key(path))
+
+
+@lru_cache(maxsize=256)
+def _stream_durations_cached(path: str, mtime_ns: int, size: int) -> dict[str, float]:
+    durations = {}
+    for stream in _probe_media_cached(path, mtime_ns, size).get("streams", []):
+        kind = stream.get("codec_type")
+        if kind not in {"video", "audio"} or kind in durations:
+            continue
+        value = stream.get("duration")
+        if value in {None, "N/A"}:
+            # WebM/MKV often omit stream durations; inspect packets without buffering them in memory.
+            first, last = math.inf, -math.inf
+            with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as packets:
+                subprocess.run([
+                    "ffprobe", "-v", "error", "-select_streams", "v:0" if kind == "video" else "a:0",
+                    "-show_entries", "packet=pts_time,duration_time", "-of", "compact=p=0:nk=0", path,
+                ], stdout=packets, stderr=subprocess.PIPE, text=True, check=True, timeout=30)
+                packets.seek(0)
+                for line in packets:
+                    fields = dict(item.split("=", 1) for item in line.strip().split("|") if "=" in item)
+                    if fields.get("pts_time") in {None, "N/A"}:
+                        continue
+                    start = float(fields["pts_time"])
+                    length = float(fields.get("duration_time", "0").replace("N/A", "0"))
+                    if not math.isfinite(start) or not math.isfinite(length) or length < 0:
+                        raise ValueError(f"Invalid {kind} packet timing.")
+                    first, last = min(first, start), max(last, start + length)
+            value = last - first
+        duration = float(value)
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError(f"Could not verify {kind} stream duration.")
+        durations[kind] = duration
+    return durations
+
+
+def get_stream_durations(path: Path) -> dict[str, float]:
+    """Return the time coverage of the first video/audio tracks used by our encoders."""
+    return _stream_durations_cached(*_probe_key(path))
 
 
 def get_duration(path: Path) -> float:

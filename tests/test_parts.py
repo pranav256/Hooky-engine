@@ -132,6 +132,7 @@ def test_fragment_resume_after_interruption_does_not_reencode_completed_fragment
 
     monkeypatch.setattr(renderer, "cut_clip", cut)
     monkeypatch.setattr(renderer, "get_duration", lambda path: 1 if "fragment_" in path.name else 2)
+    monkeypatch.setattr(renderer, "_valid_render", lambda path, expected, **kwargs: path.is_file())
     monkeypatch.setattr(renderer, "has_audio", lambda path: False)
     monkeypatch.setattr(renderer.subprocess, "run", assemble)
     options = PartsOptions(no_subs=True)

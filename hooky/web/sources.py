@@ -1,14 +1,13 @@
 """Opaque references to uploaded media; never resolve client-supplied paths."""
 from __future__ import annotations
 
-import json
 import math
 import os
 import re
-import subprocess
 from pathlib import Path
 
 from hooky.config import PROJECT_ROOT
+from hooky.core.utils import get_stream_durations, probe_media
 from hooky.web.jobs import _redirected
 
 LOCAL_SOURCE = re.compile(r"local:[0-9a-f]{32}\Z")
@@ -38,15 +37,11 @@ def local_source(reference: str, directory: Path | None = None) -> Path:
 
 
 def probe_video(path: Path) -> dict:
-    result = subprocess.run([
-        "ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height",
-        "-of", "json", str(path),
-    ], capture_output=True, text=True, check=True, timeout=30)
-    data = json.loads(result.stdout)
+    data = probe_media(path)
     video = next((stream for stream in data["streams"] if stream.get("codec_type") == "video"), None)
     if not video:
         raise ValueError("Selected file has no video stream.")
-    duration = float(data["format"]["duration"])
+    duration = min(get_stream_durations(path).values())
     if not math.isfinite(duration) or not 0 < duration <= 86400 or min(video["width"], video["height"]) <= 0:
         raise ValueError("Choose a video with a valid duration of at most 24 hours.")
     return {"duration": duration, "width": video["width"], "height": video["height"]}

@@ -8,17 +8,17 @@ from uuid import uuid4
 
 from ..config import REELS_MAX_DURATION
 from ..core.checkpoints import digest, file_revision, load_checkpoint, save_checkpoint
-from ..core.cutter import cut_clip, encoding_profile
+from ..core.cutter import cut_clip, encoding_profile, _valid_render
 from ..core.lowspec import lowspec_input_args
 from ..core.subtitles import STYLES, build_ass
 from ..core.utils import get_duration, has_audio
 from ..options import PartsOptions
 
 
-def valid_part(path: Path, expected: float) -> bool:
+def valid_part(path: Path, expected: float, *, require_audio: bool = False) -> bool:
     try:
         actual = get_duration(path)
-        return path.stat().st_size > 0 and actual <= REELS_MAX_DURATION and abs(actual - expected) < 0.5
+        return actual <= REELS_MAX_DURATION and _valid_render(path, expected, require_audio=require_audio)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return False
 
@@ -42,7 +42,8 @@ def render_part(video: Path, part: dict, words: list[dict], output_dir: Path,
     path = output_dir / f"part_{part['index']:03d}.mp4"
     checkpoint = output_dir / ".checkpoints" / f"part_{part['index']:03d}.json"
     fragments_dir = output_dir / ".fragments" / digest(signature)
-    if load_checkpoint(checkpoint, signature) and valid_part(path, part["duration"]):
+    require_audio = has_audio(video)
+    if load_checkpoint(checkpoint, signature) and valid_part(path, part["duration"], require_audio=require_audio):
         print(f"[parts] Reusing completed {path.name}")
         if fragments_dir.exists():
             shutil.rmtree(fragments_dir)
@@ -54,7 +55,7 @@ def render_part(video: Path, part: dict, words: list[dict], output_dir: Path,
         fragment_signature = {"part": signature, "fragment": fragment}
         rendered = fragments_dir / f"fragment_{index:03d}.mp4"
         state = fragments_dir / f"fragment_{index:03d}.json"
-        if not (load_checkpoint(state, fragment_signature) and valid_part(rendered, end - start)):
+        if not (load_checkpoint(state, fragment_signature) and valid_part(rendered, end - start, require_audio=require_audio)):
             selected = [word for word in words if word["start"] < end and word["end"] > start]
             ass = None
             if selected:
@@ -76,10 +77,8 @@ def render_part(video: Path, part: dict, words: list[dict], output_dir: Path,
             "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
             "-movflags", "+faststart", str(temporary),
         ], check=True, capture_output=True, timeout=300)
-        if not valid_part(temporary, part["duration"]):
+        if not valid_part(temporary, part["duration"], require_audio=require_audio):
             raise RuntimeError(f"Incomplete or over-length output for {path.name}")
-        if has_audio(video) and not has_audio(temporary):
-            raise RuntimeError(f"Missing source audio in {path.name}")
         temporary.replace(path)
         save_checkpoint(checkpoint, signature, {"complete": True})
     except subprocess.CalledProcessError as exc:

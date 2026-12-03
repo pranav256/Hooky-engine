@@ -299,7 +299,24 @@ def extract_ranked_scenes(
             "chunk": chunk_cues,
         })
 
-    return ranked
+    return _bound_hooks(ranked, duration or max(cue["end"] for cue in cues))
+
+
+def _bound_hooks(hooks: list[dict], duration: float) -> list[dict]:
+    bounded = []
+    for hook in hooks:
+        start, end = hook["start"], hook["end"]
+        if not math.isfinite(start + end):
+            continue
+        start = round(max(0.0, start), 2)
+        end = round(min(duration, end, start + 90), 2)
+        if end <= start or any(start < other["end"] and end > other["start"] for other in bounded):
+            continue
+        seconds = round(end - start, 1)
+        bounded.append({**hook, "start": start, "end": end,
+                        "start_fmt": format_timestamp(start), "end_fmt": format_timestamp(end),
+                        "duration": f"{seconds:.1f}s", "duration_seconds": seconds})
+    return bounded
 
 
 def build_dynamic_hooks_from_cues(cues: list[dict], video_id: str, top_blocks: list[dict]) -> list[dict]:
@@ -397,9 +414,11 @@ def _cached_source(path: Path, signature: dict) -> tuple[dict, list[dict]] | Non
                     or type(cue["start"]) not in {int, float}
                     or type(cue["end"]) not in {int, float}
                     or not math.isfinite(cue["start"] + cue["end"])
-                    or not 0 <= cue["start"] < cue["end"]):
+                    or not 0 <= cue["start"] <= cue["end"]):
                 return None
-        return meta, cues
+        # Whisper can emit zero-duration cues; keep the rest of the transcript.
+        cues = [cue for cue in cues if cue["end"] > cue["start"]]
+        return (meta, cues) if cues else None
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
@@ -500,6 +519,7 @@ async def prepare_source(url: str, cache_dir: Path, job: dict, log=print) -> tup
         else:
             log("[captions] Warning: Audio stream probe failed; proceeding with heuristic analysis")
 
+    cues = [cue for cue in cues if cue["end"] > cue["start"]]
     if cues:
         # shortcut: remote captions may change within 24h; add explicit refresh if needed.
         try:
@@ -781,6 +801,9 @@ For EACH moment, return valid JSON array:
         if not formatted_hooks:
             raise RuntimeError("No usable speech or video hooks were found.")
 
+        formatted_hooks = _bound_hooks(formatted_hooks, duration or max(cue["end"] for cue in cues))
+        if not formatted_hooks:
+            raise RuntimeError("No usable speech clips fit inside this source.")
         for hook in formatted_hooks:
             hook["cues"] = _caption_cues(cues, hook["start"], hook["end"])
 

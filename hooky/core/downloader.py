@@ -1,6 +1,7 @@
 ﻿"""Link handling: expand playlist/channel URLs, download videos with yt-dlp.
 
-Supported link formats in links.txt (one per line, '#' starts a comment):
+Supported link formats in links.txt (one per line; lines starting with '#'
+are comments):
 
     https://youtube.com/watch?v=...          one video, default settings
     https://youtube.com/watch?v=... | clips=5 | min=10 max=45
@@ -22,8 +23,8 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
-from ..config import (OUTPUT_DIR, SOURCE_LONG_SECONDS, SOURCE_MAX_HEIGHT_LONG,
-                      SOURCE_MAX_HEIGHT_SHORT)
+from ..config import (OUTPUT_DIR, PROJECT_ROOT, SOURCE_LONG_SECONDS,
+                      SOURCE_MAX_HEIGHT_LONG, SOURCE_MAX_HEIGHT_SHORT)
 from .lowspec import lowspec_encode_args, lowspec_input_args
 from .source_text import (download_source_captions, load_caption_file,
                            sidecar_caption_file)
@@ -33,20 +34,17 @@ DOWNLOADS_DIR = OUTPUT_DIR / "downloads"
 VIDEO_HOST_HINTS = re.compile(
     r"^https?://", re.IGNORECASE)
 
-# yt-dlp format: pre-merged h264/aac MP4, capped at an adaptive height (the
-# cut renders 1080x1920, so this keeps the master sharp before the vertical
-# crop). The highest profile uses <=1440p for long videos and <=2160p for
-# short ones; QUALITY=high/low opts into lighter source downloads.
 PROBE_FORMAT = "bv*+ba/b"    # permissive: only used to LIST formats, not download
-
-
-class YouTubeAuthRequired(RuntimeError):
-    """YouTube refused an anonymous or invalidly authenticated request."""
 
 
 _YTDLP_BROWSERS = frozenset({
     "brave", "chrome", "chromium", "edge", "firefox", "opera", "safari",
     "vivaldi", "whale",
+})
+
+# yt-dlp's Python API expects the uppercase names of its Linux keyring enum.
+_YTDLP_KEYRINGS = frozenset({
+    "BASICTEXT", "GNOMEKEYRING", "KWALLET", "KWALLET5", "KWALLET6",
 })
 
 
@@ -102,7 +100,7 @@ def _parse_browser_source(value: str) -> tuple[str, str | None, str | None, str 
             "browser[+keyring][:profile][::container]"
         )
     browser = browser_parts[0].lower()
-    keyring = browser_parts[1].lower() if len(browser_parts) == 2 else None
+    keyring = browser_parts[1].upper() if len(browser_parts) == 2 else None
     if not browser or browser not in _YTDLP_BROWSERS:
         raise ValueError(
             f"Unsupported browser '{browser}' in YTDLP_COOKIES_FROM_BROWSER; "
@@ -111,6 +109,11 @@ def _parse_browser_source(value: str) -> tuple[str, str | None, str | None, str 
     if len(browser_parts) == 2 and not keyring:
         raise ValueError(
             "YTDLP_COOKIES_FROM_BROWSER has an empty keyring after '+'"
+        )
+    if keyring and keyring not in _YTDLP_KEYRINGS:
+        raise ValueError(
+            f"Unsupported keyring '{keyring}' in YTDLP_COOKIES_FROM_BROWSER; "
+            f"choose one of {', '.join(sorted(_YTDLP_KEYRINGS))}"
         )
     return browser, profile, keyring, container
 
@@ -130,6 +133,8 @@ def _auth_options_from_env(env: Mapping[str, str]) -> dict[str, object]:
         auth["cookiesfrombrowser"] = _parse_browser_source(browser_value)
     if cookie_value:
         path = Path(os.path.expanduser(cookie_value))
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
         if not path.exists():
             raise FileNotFoundError(
                 f"YTDLP_COOKIES_FILE does not exist: {path}. "
@@ -220,8 +225,8 @@ def youtube_auth_help() -> str:
     )
 
 
-def _auth_failure(error: BaseException) -> YouTubeAuthRequired:
-    return YouTubeAuthRequired(f"{error}\n\n[youtube] {youtube_auth_help()}")
+def _auth_failure(error: BaseException) -> RuntimeError:
+    return RuntimeError(f"{error}\n\n[youtube] {youtube_auth_help()}")
 
 
 def yt_dlp_auth_opts(env: Mapping[str, str] | None = None) -> dict[str, object]:

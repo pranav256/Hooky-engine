@@ -84,6 +84,7 @@ jobs:
           repository: pranav256/Hooky-website
           ref: ${{ env.WEBSITE_REVISION }}
           path: Hooky-website
+          lfs: true
       - uses: actions/setup-node@v4
         with:
           node-version: 20

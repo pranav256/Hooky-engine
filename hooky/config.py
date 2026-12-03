@@ -1,5 +1,6 @@
 """Configuration loaded from environment / .env file."""
 import os
+import sys
 from pathlib import Path
 
 from .dotenv import parse_dotenv
@@ -14,13 +15,35 @@ DOTENV_KEYS: set[str] = set()
 def _load_dotenv() -> None:
     if os.environ.get("HOOKY_SETTINGS_SNAPSHOT") == "1" or not ENV_FILE.exists():
         return
-    for key, value in parse_dotenv(ENV_FILE.read_text(encoding="utf-8")).items():
+    try:
+        values = parse_dotenv(ENV_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        # Keep setup, doctor, and Studio usable so they can report the problem.
+        print(f"[hooky] {ENV_FILE} was not loaded: {exc} "
+              "Fix that line by hand or delete the file, then run `hooky setup`.",
+              file=sys.stderr)
+        return
+    for key, value in values.items():
         if key not in os.environ:
             os.environ[key] = value
             DOTENV_KEYS.add(key)
 
 
 _load_dotenv()
+
+
+def _env_int(key: str, default: int) -> int:
+    try:
+        return int(os.environ.get(key, default))
+    except ValueError:
+        return int(default)
+
+
+def _env_float(key: str, default: float) -> float:
+    try:
+        return float(os.environ.get(key, default))
+    except ValueError:
+        return float(default)
 
 # --- Gemini ---------------------------------------------------------------
 # NOTE on free-tier limits: Google no longer publishes fixed RPM/RPD tables —
@@ -84,12 +107,11 @@ SESSION_FILE = _resolve_path(
     os.environ.get("IG_SESSION_FILE", ""), PROJECT_ROOT / ".ig_session")
 LINKS_FILE = _resolve_path(os.environ.get("LINKS_FILE", ""), PROJECT_ROOT / "links.txt")
 CHANNELS_FILE = _resolve_path(os.environ.get("CHANNELS_FILE", ""), PROJECT_ROOT / "channels.txt")
-CHANNEL_BACKLOG_MAX = int(os.environ.get("CHANNEL_BACKLOG_MAX", "20"))
-CHANNEL_SCAN_MAX = int(os.environ.get("CHANNEL_SCAN_MAX", "0"))
+CHANNEL_BACKLOG_MAX = _env_int("CHANNEL_BACKLOG_MAX", 20)
+CHANNEL_SCAN_MAX = _env_int("CHANNEL_SCAN_MAX", 0)
 
 # --- Reels constraints (Instagram limits) ---------------------------------
 REELS_MAX_DURATION = 90          # seconds
-REELS_ASPECT = (9, 16)           # width : height
 CLIP_WIDTH = 1080
 CLIP_HEIGHT = 1920
 TARGET_FPS = 30
@@ -100,18 +122,15 @@ TARGET_FPS = 30
 # only contributes about 608 horizontal pixels to a 9:16 crop, so the default
 # highest profile keeps more source detail: 1440p for long videos and up to
 # 2160p for short ones. Set SOURCE_MAX_HEIGHT to pin one cap for everything.
-_QUALITY_PRESET = runtime_quality_preset(os.environ.get("QUALITY", "highest").strip().lower())
-_PINNED_HEIGHT = os.environ.get("SOURCE_MAX_HEIGHT", "").strip()
-SOURCE_LONG_THRESHOLD_MINUTES = float(
-    os.environ.get("SOURCE_LONG_THRESHOLD_MINUTES", "10"))
-if _PINNED_HEIGHT:
-    SOURCE_MAX_HEIGHT_LONG = int(_PINNED_HEIGHT)
-    SOURCE_MAX_HEIGHT_SHORT = int(_PINNED_HEIGHT)
-else:
-    SOURCE_MAX_HEIGHT_LONG = int(os.environ.get(
-        "SOURCE_MAX_HEIGHT_LONG", _QUALITY_PRESET.source_max_height_long))
-    SOURCE_MAX_HEIGHT_SHORT = int(os.environ.get(
-        "SOURCE_MAX_HEIGHT_SHORT", _QUALITY_PRESET.source_max_height_short))
+_QUALITY_PRESET = runtime_quality_preset(
+    os.environ.get("QUALITY", "").strip().lower() or "highest")
+SOURCE_LONG_THRESHOLD_MINUTES = _env_float("SOURCE_LONG_THRESHOLD_MINUTES", 10)
+SOURCE_MAX_HEIGHT_LONG = _env_int("SOURCE_MAX_HEIGHT_LONG", _QUALITY_PRESET.source_max_height_long)
+SOURCE_MAX_HEIGHT_SHORT = _env_int("SOURCE_MAX_HEIGHT_SHORT", _QUALITY_PRESET.source_max_height_short)
+if os.environ.get("SOURCE_MAX_HEIGHT", "").strip():
+    # An unparseable pin is ignored, leaving the per-length caps above.
+    SOURCE_MAX_HEIGHT_LONG = _env_int("SOURCE_MAX_HEIGHT", SOURCE_MAX_HEIGHT_LONG)
+    SOURCE_MAX_HEIGHT_SHORT = _env_int("SOURCE_MAX_HEIGHT", SOURCE_MAX_HEIGHT_SHORT)
 SOURCE_LONG_SECONDS = SOURCE_LONG_THRESHOLD_MINUTES * 60.0
 
 # --- Posting window ----------------------------------------------------------
@@ -130,7 +149,7 @@ def _env_minutes(key: str, default_minutes: float) -> float:
 
 QUEUE_MIN_GAP = _env_minutes("QUEUE_MIN_GAP_MINUTES", 60)    # min seconds between posts
 QUEUE_MAX_GAP = _env_minutes("QUEUE_MAX_GAP_MINUTES", 120)   # upper bound (randomized)
-QUEUE_MAX_ATTEMPTS = int(os.environ.get("QUEUE_MAX_ATTEMPTS", "3"))
+QUEUE_MAX_ATTEMPTS = _env_int("QUEUE_MAX_ATTEMPTS", 3)
 
 
 def _env_bool(key: str, default: bool) -> bool:
@@ -150,9 +169,8 @@ MAKE_COVERS = _env_bool("MAKE_COVERS", False)
 AUDIO_NORMALIZATION = _env_bool("AUDIO_NORMALIZATION", True)
 AUTO_CLIP_MODE = os.environ.get("AUTO_CLIP_MODE", "content").strip().lower() or "content"
 
-# These are intentionally enabled for the user's disposable-media workflow.
-# Queue history and manifests are always retained; only confirmed media files
-# are eligible for removal.
+# Off by default; when enabled, only confirmed media files are removed.
+# Queue history and manifests are always kept.
 DELETE_SOURCE_AFTER_CLIP = _env_bool("DELETE_SOURCE_AFTER_CLIP", False)
 DELETE_POSTED_CLIPS = _env_bool("DELETE_POSTED_CLIPS", False)
 

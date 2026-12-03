@@ -585,7 +585,7 @@
               </div>
               <div id="draft-preview" class="draft-preview" hidden>
                 <video controls playsinline preload="metadata" aria-label="Rendered low-resolution clip preview"></video>
-                <button type="button" onclick="document.getElementById('draft-preview').hidden=true">Close preview</button>
+                <button type="button" onclick="this.parentElement.querySelector('video').pause(); this.parentElement.hidden=true">Close preview</button>
               </div>
               <button id="draft-render-btn" type="button" onclick="renderDraftPreview()" disabled>Render 10-second draft</button>
               <!-- Caption editor -->

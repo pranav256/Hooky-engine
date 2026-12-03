@@ -23,6 +23,8 @@ def isolated_studio(tmp_path, monkeypatch):
     }.items():
         monkeypatch.setattr(server, name, path)
     monkeypatch.setattr(server.os, "environ", server.os.environ.copy())
+    for key in server.DOTENV_KEYS:
+        server.os.environ.pop(key, None)
     monkeypatch.setattr(server, "DOTENV_KEYS", set())
     async def fake_start(manager, kind, payload, environment, project_root):
         from uuid import uuid4
@@ -77,6 +79,31 @@ def test_batch_export_validates_every_selected_clip_before_launch():
     assert client.post("/api/jobs/batch", json={"url": "https://example.com/video", "clips": []}).status_code == 400
 
 
+def test_batch_resume_relationship_survives_saved_history():
+    source = "https://example.com/video"
+    manager = server._job_manager()
+    original = {"id": "make_original", "type": "make", "status": "failed", "logs": [],
+                "request": {"target": source, "style": "gold", "framing": "fit"},
+                "result": {"hooks": [{"start": 1, "end": 5}, {"start": 5, "end": 9}]}}
+    manager.jobs[original["id"]] = original
+    body = {"url": source, "style": "gold", "framing": "fit", "resume_of": original["id"],
+            "resume_indices": [1], "clips": [{"start": 5, "end": 9}]}
+    response = client.post("/api/jobs/batch", json=body)
+    assert response.status_code == 200
+    recovery = manager.jobs[response.json()["job_id"]]
+    manager._save(original)
+    manager._save(recovery)
+    restored = server.JobManager(manager.directory).jobs[recovery["id"]]["request"]
+    assert restored["resume_of"] == original["id"] and restored["resume_indices"] == [1]
+    assert client.post("/api/jobs/batch", json=body).status_code == 409
+    recovery["status"] = "failed"
+    recovery["result"] = {"clips": [{"index": 0, "status": "completed"}]}
+    assert client.post("/api/jobs/batch", json=body).status_code == 409
+    assert client.post("/api/jobs/batch", json={**body, "resume_indices": [0]}).status_code == 400
+    assert client.post("/api/jobs/batch", json={**body, "resume_indices": [True]}).status_code == 400
+    assert client.post("/api/jobs/batch", json={**body, "resume_of": "missing"}).status_code == 400
+
+
 @pytest.mark.parametrize("style", [None, "gold"])
 def test_batch_uses_one_settings_snapshot_for_defaults_and_paths(monkeypatch, style):
     manager = server._job_manager()
@@ -108,6 +135,9 @@ def test_upload_local_video_keeps_opaque_reference_and_mime(monkeypatch):
     assert video.status_code == 200 and video.content == b"fixture"
     assert video.headers["content-type"] == "video/webm"
     assert client.post("/api/analyze/start", json={"url": data["url"]}).status_code == 200
+    make = client.post("/api/jobs/make", json={"target": data["url"]})
+    assert make.status_code == 200
+    assert server._job_manager().jobs[make.json()["job_id"]]["request"]["target"] == data["url"]
 
 
 def test_local_video_deletion_refuses_running_jobs_and_removes_unreferenced_upload():
@@ -343,6 +373,20 @@ def test_cors_and_json_content_type():
     # 3. Simple text/plain post without json content-type must be rejected with 415
     res_bad_ct = client.post("/api/env", content="RAW_TEST=1", headers={"Content-Type": "text/plain"})
     assert res_bad_ct.status_code == 415
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example", "null", "http://localhost.evil.example", "http://[::1].evil.example"])
+def test_foreign_origin_cannot_mutate_sources_even_with_cookie_auth(origin):
+    cookies = TestClient(app, cookies={"hooky_token": TOKEN})
+    response = cookies.post("/api/channels", json={"channels": ["@unwanted"]}, headers={"Origin": origin})
+    assert response.status_code == 403
+    assert not server._configured_path("CHANNELS_FILE").exists()
+
+
+def test_ipv6_loopback_origin_matches_allowed_host():
+    response = client.get("/api/env", headers={"Origin": "http://[::1]:8000"})
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://[::1]:8000"
 
 
 

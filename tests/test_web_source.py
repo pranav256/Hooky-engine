@@ -44,6 +44,18 @@ def test_source_reused_across_workers_without_network_or_transcription(tmp_path,
     assert not list((tmp_path / "second").iterdir())
 
 
+@pytest.mark.parametrize("only_zero_duration", [False, True])
+def test_cached_transcript_drops_zero_duration_cues(tmp_path, source, only_zero_duration):
+    expected = prepare(tmp_path)
+    path = next((analyzer.OUTPUT_DIR / "web_cache").glob("prepared_*.json"))
+    cached = json.loads(path.read_text(encoding="utf-8"))
+    zero = {"start": 3, "end": 3, "text": "Untimed speech"}
+    cached["value"]["cues"] = [zero] if only_zero_duration else [*cached["value"]["cues"], zero]
+    path.write_text(json.dumps(cached), encoding="utf-8")
+    assert prepare(tmp_path, "second") == expected
+    assert source[0].call_count == source[1].await_count == (2 if only_zero_duration else 1)
+
+
 @pytest.mark.parametrize("setting,value", [
     ("SOURCE_SUB_LANGS", "fr"), ("SUBTITLE_SOURCE", "source"), ("SUB_LANG", "fr"),
     ("WHISPER_MODEL", "small"), ("WHISPER_COMPUTE", "float32"), ("url", "https://example.com/other"),
@@ -106,7 +118,8 @@ def test_whisper_fallback_reused_and_language_respected(tmp_path, monkeypatch, s
     from hooky.core import subtitles
     monkeypatch.setenv("SUBTITLE_SOURCE", "whisper")
     monkeypatch.setenv("SUB_LANG", "fr")
-    transcribe = Mock(return_value=[{"start": 1, "end": 2, "word": "Bonjour."}])
+    transcribe = Mock(return_value=[{"start": 1, "end": 2, "word": "Bonjour."},
+                                    {"start": 2, "end": 2, "word": "Untimed."}])
     monkeypatch.setattr(subtitles, "transcribe", transcribe)
 
     async def audio(*args, **kwargs):

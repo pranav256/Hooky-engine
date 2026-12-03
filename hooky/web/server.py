@@ -28,7 +28,7 @@ from hooky.config import PROJECT_ROOT, ENV_FILE, DOTENV_KEYS
 from hooky import __version__
 from hooky.dotenv import parse_dotenv, dump_dotenv, validate_settings, SECRET_KEYS, MASK
 from hooky.setup.storage import write_env, SetupStorageError
-from hooky.web.jobs import JobManager, prune_cache
+from hooky.web.jobs import JobManager, TERMINAL, prune_cache
 from hooky.doctor import dependency_checks
 from hooky.desktop import open_path
 from hooky.core.subtitles import STYLES
@@ -84,9 +84,10 @@ async def lifespan(app):
 
 app = FastAPI(title="Hooky Web Studio & Control Portal", version=__version__, lifespan=lifespan)
 
+LOCAL_ORIGIN = r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?"
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_origin_regex=f"^{LOCAL_ORIGIN}$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -106,6 +107,9 @@ async def security_middleware(request: Request, call_next):
 
     # 2. Token authentication for /api/* routes (exempt CORS OPTIONS preflight)
     if request.url.path.startswith("/api/") and request.method != "OPTIONS":
+        origin = request.headers.get("origin")
+        if origin and not re.fullmatch(LOCAL_ORIGIN, origin):
+            return JSONResponse(status_code=403, content={"detail": "Forbidden: only local Studio origins are allowed."})
         token = (
             request.headers.get("x-hooky-token")
             or request.cookies.get("hooky_token")
@@ -641,6 +645,38 @@ def _clip_payload(data: dict, settings: dict[str, str] | None = None) -> dict:
     return payload
 
 
+def _completed_job_clips(job: dict, seen: set[str] | None = None) -> tuple[set[int], bool]:
+    seen = seen if seen is not None else set()
+    job_id = job.get("id")
+    if not job_id or job_id in seen:
+        return set(), False
+    seen.add(job_id)
+    planned = job.get("request", {}).get("clips") if job.get("type") == "batch" else (job.get("result") or {}).get("hooks")
+    if not isinstance(planned, list):
+        return set(), False
+    outcomes = (job.get("result") or {}).get("clips")
+    if job.get("status") == "completed":
+        completed = set(range(len(planned)))
+    elif isinstance(outcomes, list):
+        completed = {row["index"] for row in outcomes if isinstance(row, dict)
+                     and type(row.get("index")) is int and 0 <= row["index"] < len(planned)
+                     and row.get("status") == "completed"}
+    else:
+        completed = set(range(min(len(planned), len(job.get("output_files") or []))))
+    active_recovery = False
+    for recovery in _job_manager().jobs.values():
+        request = recovery.get("request") or {}
+        if request.get("resume_of") != job_id:
+            continue
+        recovered, active = _completed_job_clips(recovery, seen)
+        active_recovery |= active or recovery.get("status") not in TERMINAL
+        indices = request.get("resume_indices") or []
+        for index in recovered:
+            if index < len(indices) and type(indices[index]) is int and 0 <= indices[index] < len(planned):
+                completed.add(indices[index])
+    return completed, active_recovery
+
+
 @app.post("/api/jobs/batch")
 async def render_selected_clips(request: Request):
     data = await _request_object(request)
@@ -649,7 +685,27 @@ async def render_selected_clips(request: Request):
         raise HTTPException(status_code=400, detail="Select 1–100 clips to export.")
     settings = _runtime_settings()
     payloads = [_clip_payload({**data, **clip, "url": data.get("url")}, settings) for clip in clips]
-    return await _launch("batch", {"url": payloads[0]["url"], "clips": payloads, "title": "Selected clips"}, settings)
+    payload = {"url": payloads[0]["url"], "clips": payloads, "title": "Selected clips"}
+    if "resume_of" in data:
+        original = _job_manager().jobs.get(_request_text(data, "resume_of"))
+        if not original or original.get("status") not in {"failed", "cancelled", "interrupted"}:
+            raise HTTPException(status_code=400, detail="Choose an unfinished job from history to resume.")
+        prior = original.get("request") or {}
+        planned = prior.get("clips") if original["type"] == "batch" else (original.get("result") or {}).get("hooks")
+        indices = data.get("resume_indices")
+        if (not isinstance(planned, list) or not isinstance(indices, list) or len(indices) != len(clips)
+                or any(type(index) is not int or not 0 <= index < len(planned) for index in indices)
+                or len(set(indices)) != len(indices)):
+            raise HTTPException(status_code=400, detail="The clips no longer match this job. Reload history and try again.")
+        for index, clip in zip(indices, payloads):
+            expected = _clip_payload({**prior, **planned[index], "url": prior.get("url") or prior.get("target")}, settings)
+            if any(clip[key] != expected[key] for key in ("url", "start", "end", "style", "framing")):
+                raise HTTPException(status_code=400, detail="The clips no longer match this job. Reload history and try again.")
+        completed, active = _completed_job_clips(original)
+        if active or completed.intersection(indices):
+            raise HTTPException(status_code=409, detail="These clips are already being recovered or have finished.")
+        payload.update(resume_of=original["id"], resume_indices=indices)
+    return await _launch("batch", payload, settings)
 
 
 @app.post("/api/jobs/draft")
@@ -685,7 +741,9 @@ async def launch_make_job(request: Request):
     target = _request_text(data, "target")
     if "url" in data:
         _video_url(data)
-    if target.startswith("-") or any(char in target for char in "\r\n") or (target and not (validate_video_url(target) or target.startswith("@") or Path(target).is_file())):
+    if target.startswith("local:"):
+        _video_url({"url": target})
+    elif target.startswith("-") or any(char in target for char in "\r\n") or (target and not (validate_video_url(target) or target.startswith("@") or Path(target).is_file())):
         raise HTTPException(status_code=400, detail="Target must be a valid URL, @channel, or local file.")
     style, framing = _render_options(data)
     return await _launch("make", {"target": target, "style": style, "framing": framing})

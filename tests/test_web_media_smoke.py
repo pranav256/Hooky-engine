@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -67,6 +68,123 @@ def test_whisper_decoder_reads_real_uploaded_media(local_media):
     assert samples.ndim == 1 and samples.dtype.name == "float32"
     assert abs(len(samples) / 16000 - 3) < 0.1
     assert abs(samples).max() > 0.01
+
+
+@pytest.mark.parametrize("short_stream", ["video", "audio"])
+@pytest.mark.parametrize("framing", ["center", "fit"])
+def test_mismatched_streams_never_publish(tmp_path, monkeypatch, short_stream, framing):
+    from hooky.core import cutter
+    from hooky.web import rendering
+    from hooky.web.sources import probe_video
+
+    source = tmp_path / "mismatch.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+        f"color=s=320x180:r=30:d={1 if short_stream == 'video' else 4}",
+        "-f", "lavfi", "-i", f"sine=duration={1 if short_stream == 'audio' else 4}",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source),
+    ], check=True, capture_output=True, timeout=30)
+    assert probe_video(source)["duration"] == pytest.approx(1, abs=0.05)
+    assert not cutter._valid_render(source, 4, require_audio=True)
+    with pytest.raises(cutter.IncompleteRenderError):
+        cutter.cut_clip(source, 0, 3, tmp_path / "direct.mp4", framing=framing, draft=True)
+    assert not (tmp_path / "direct.mp4").exists()
+    monkeypatch.setattr(rendering, "OUTPUT_DIR", tmp_path / "output")
+    downloads = []
+
+    async def download(*args, **kwargs):
+        downloads.append(args)
+        shutil.copyfile(source, args[args.index("-o") + 1])
+        class Process:
+            returncode = 0
+            async def communicate(self):
+                return b"", b""
+        return Process()
+
+    monkeypatch.setattr(rendering.asyncio, "create_subprocess_exec", download)
+    payload = {"url": "https://example.com/video", "start": 0, "end": 3, "style": "clean", "framing": "center"}
+    with pytest.raises(cutter.IncompleteRenderError, match="section is too short"):
+        asyncio.run(rendering.render_clip(payload, {"id": "mismatch"}, tmp_path / "cache", []))
+    assert len(downloads) == 2
+    assert not list((tmp_path / "output").rglob("*.mp4"))
+
+
+def test_mkv_without_stream_durations_uses_actual_packets(tmp_path, local_media):
+    from hooky.core.utils import get_stream_durations
+    from hooky.web.sources import probe_video
+
+    source = tmp_path / "source.mkv"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(local_media), "-c", "copy", str(source)],
+                   check=True, capture_output=True, timeout=30)
+    durations = get_stream_durations(source)
+    assert durations["video"] == pytest.approx(3, abs=0.05)
+    assert durations["audio"] == pytest.approx(3, abs=0.1)
+    assert probe_video(source)["duration"] == pytest.approx(3, abs=0.1)
+
+
+def test_uploaded_video_make_job_exports_through_real_worker_and_survives_restart(tmp_path, monkeypatch, local_media):
+    from fastapi.testclient import TestClient
+    from hooky.core.checkpoints import digest, save_checkpoint
+    from hooky.core.utils import get_stream_durations
+    from hooky.web import server
+
+    for name, value in {
+        "HOOKY_PROJECT_ROOT": str(tmp_path), "HOOKY_SETTINGS_SNAPSHOT": "1",
+        "STATE_DIR": str(tmp_path / "state"), "OUTPUT_DIR": str(tmp_path / "output"),
+        "HOOKY_LOCAL_SOURCE_DIR": str(tmp_path / "state" / "web_sources"),
+        "GEMINI_API_KEY": "", "IG_PASSWORD": "", "YTDLP_COOKIES_FROM_BROWSER": "", "YTDLP_COOKIES_FILE": "",
+        "SUBTITLE_SOURCE": "auto", "SOURCE_SUB_LANGS": "en,en-US,en-GB", "SUB_LANG": "",
+        "WHISPER_MODEL": "tiny", "WHISPER_COMPUTE": "int8", "FFMPEG_THREADS": "2", "X264_PRESET": "ultrafast",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(server, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(server, "ENV_FILE", tmp_path / ".env")
+    monkeypatch.setattr(server, "DOTENV_KEYS", set())
+    monkeypatch.setattr(server, "_STABLE_SETTINGS", {"STATE_DIR": str(tmp_path / "state"), "HOOKY_WEB_TOKEN": "", "IG_SESSION_FILE": ""})
+    monkeypatch.setattr(server, "_MANAGER", None)
+    monkeypatch.setattr(server, "_JOBS", {})
+    with TestClient(server.app, headers={"X-Hooky-Token": server.get_web_token()}) as api:
+        uploaded = api.post("/api/sources", content=local_media.read_bytes(), headers={"X-Filename": "meeting.mp4"})
+        assert uploaded.status_code == 200
+        metadata = uploaded.json()
+        reference = metadata.pop("url")
+        source = tmp_path / "state" / "web_sources" / metadata["id"] / "source.mp4"
+        signature = {"version": 1, "url": reference, "source": "auto", "languages": "en,en-US,en-GB",
+                     "language": None, "model": "tiny", "compute": "int8", "auth": digest([]),
+                     "local_revision": [source.stat().st_size, source.stat().st_mtime_ns]}
+        # Seed a valid transcript so this offline smoke exercises the worker without a model download.
+        save_checkpoint(tmp_path / "output" / "web_cache" / f"prepared_{digest(signature)}.json", signature, {
+            "checked": time.time(), "metadata": metadata, "cues": [{"start": 0, "end": 3,
+                "text": "Talking to customers first saves a startup time and money, and gives your team a clear direction."}],
+        })
+        launch = api.post("/api/jobs/make", json={"target": reference, "style": "clean", "framing": "fit"})
+        assert launch.status_code == 200
+        job_id = launch.json()["job_id"]
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            job = api.get(f"/api/jobs/{job_id}").json()
+            if job["status"] in {"completed", "failed", "interrupted"}:
+                break
+            time.sleep(0.1)
+        assert job["status"] == "completed", job
+        assert len(job["output_files"]) == 1
+        assert job["result"]["hooks"][0]["cues"][0]["text"].startswith("Talking to customers")
+        assert (job["result"]["source_width"], job["result"]["source_height"]) == (640, 360)
+        assert "Reusing prepared transcript" in "\n".join(job["logs"])
+        output = tmp_path / "output" / job["output_file"]
+        assert all(abs(duration - 3) < 0.1 for duration in get_stream_durations(output).values())
+        assert api.get(job["output_url"]).content == output.read_bytes()
+        manager = server._job_manager()
+        async def settle():
+            await asyncio.gather(*list(manager.tasks.values()))
+        api.portal.call(settle)
+        assert not manager.processes
+    monkeypatch.setattr(server, "_MANAGER", None)
+    with TestClient(server.app, headers={"X-Hooky-Token": server.get_web_token()}) as api:
+        restored = api.get(f"/api/jobs/{job_id}").json()
+        assert restored["status"] == "completed" and restored["output_files"] == job["output_files"]
+        assert api.get("/api/outputs").json()["count"] == 1
+        assert api.get("/api/outputs/download-all").status_code == 200
 
 
 @pytest.mark.parametrize("framing", ["center", "fit"])
